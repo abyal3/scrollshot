@@ -269,10 +269,14 @@ class ScrollshotService : AccessibilityService() {
 
             for (i in 1 until prefs.maxScreens) {
                 if (stopRequested) { endReason = "stopped"; break }
+                swiping = true
                 setStopLayerTouchable(false)
-                delay(40)
+                delay(150) // let the window change reach the system before the swipe starts
                 val swiped = swipe(x, fromY, toY)
+                delay(150)
                 setStopLayerTouchable(true)
+                ignoreTouchUntil = android.os.SystemClock.uptimeMillis() + 250
+                swiping = false
                 if (!swiped) { endReason = "scroll gesture was blocked"; break }
                 delay(450)
                 if (stopRequested) { endReason = "stopped"; break }
@@ -342,6 +346,8 @@ class ScrollshotService : AccessibilityService() {
     // ---- Tap-to-stop layer (its hint hides for a moment at every capture) ----
 
     private var stopLp: WindowManager.LayoutParams? = null
+    @Volatile private var swiping = false
+    @Volatile private var ignoreTouchUntil = 0L
 
     /** Full-screen, invisible layer: a tap anywhere stops the capture. */
     private fun showStopButton() {
@@ -361,11 +367,25 @@ class ScrollshotService : AccessibilityService() {
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
         ).apply { bottomMargin = dp(140f) })
+        // Only a real, short tap counts – never the tail of our own swipe.
+        var downAt = 0L; var downX = 0f; var downY = 0f; var downOk = false
         layer.setOnTouchListener { _, e ->
-            if (e.action == android.view.MotionEvent.ACTION_DOWN && !stopRequested) {
-                stopRequested = true
-                hint.text = "Stopping…"
-                vibrate(15)
+            val now = android.os.SystemClock.uptimeMillis()
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    downOk = !swiping && now > ignoreTouchUntil
+                    downAt = now; downX = e.rawX; downY = e.rawY
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    val moved = Math.hypot((e.rawX - downX).toDouble(), (e.rawY - downY).toDouble())
+                    if (downOk && !swiping && now - downAt < 700 && moved < dp(24f) && !stopRequested) {
+                        stopRequested = true
+                        hint.text = "Stopping…"
+                        vibrate(15)
+                    }
+                    downOk = false
+                }
+                android.view.MotionEvent.ACTION_CANCEL -> downOk = false
             }
             true
         }
