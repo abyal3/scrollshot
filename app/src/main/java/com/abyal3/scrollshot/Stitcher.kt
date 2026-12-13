@@ -44,9 +44,8 @@ class Stitcher(
     private class Frame(val px: IntArray, val sig: IntArray, val info: BooleanArray)
 
     private var prev: Frame? = null
-    private var header = 0
-    private var footer = 0
-    private var fixedKnown = false
+    /** First row of [prev] that hasn't been written out yet. */
+    private var prevTop = 0
 
     var totalHeight = 0
         private set
@@ -59,6 +58,7 @@ class Stitcher(
 
     fun addFirst(bmp: Bitmap) {
         prev = analyse(bmp)
+        prevTop = 0
         frames = 1
     }
 
@@ -72,23 +72,37 @@ class Stitcher(
         for (y in 0 until height) if (rowDiff(p.sig, y, cur.sig, y) > ROW_TOL) moved++
         if (moved < height / 100 + 3) return Result.END
 
-        if (!fixedKnown) {
-            header = fixedRun(p, cur, fromTop = true)
-            footer = fixedRun(p, cur, fromTop = false)
-            if (header + footer > height * 0.6) { header = 0; footer = 0 }
-            fixedKnown = true
-            writeRows(p.px, 0, height - footer)
-        }
-
-        val b = height - footer
-        val d = findOffset(p, cur, header, b, expected)
+        val top = fixedRun(p, cur, fromTop = true)
+        var bottomFixed = fixedRun(p, cur, fromTop = false)
+        if (top + bottomFixed > height * 0.6) bottomFixed = 0
+        val d = findOffset(p, cur, top, height - bottomFixed, expected)
         if (d <= 0) return Result.FAILED
-        if (totalHeight + d + footer > maxHeight) return Result.FULL
 
-        writeRows(cur.px, b - d, b)
+        // Where the scrolling content ends in the previous frame. Anything below it
+        // (Reply/Forward bars, bottom navigation, floating buttons) is left out here
+        // and only added once, from the very last frame.
+        val pb = contentBottom(p, cur, d, top)
+        if (totalHeight + (pb - prevTop) + (height - pb) > maxHeight) return Result.FULL
+
+        writeRows(p.px, prevTop, pb)
+        prevTop = max(pb - d, top)
         prev = cur
         frames++
         return Result.ADDED
+    }
+
+    /** Lowest row of [p] that shows up again in [c], [d] rows higher. */
+    private fun contentBottom(p: Frame, c: Frame, d: Int, top: Int): Int {
+        var run = 0
+        var a = height - 1
+        while (a > top + d) {
+            if (rowDiff(p.sig, a, c.sig, a - d) <= ROW_TOL) {
+                run++
+                if (run >= 8) return minOf(height, a + 8)
+            } else run = 0
+            a--
+        }
+        return height
     }
 
     /** Rows at the top (or bottom) that stay the same between frames: toolbars, nav bars. */
@@ -114,7 +128,8 @@ class Stitcher(
     private fun findOffset(p: Frame, c: Frame, top: Int, bottom: Int, expected: Int): Int {
         val content = bottom - top
         val minOverlap = max(60, content / 8)
-        val maxD = content - minOverlap
+        // The page can't move further than the finger did (we hold before lifting, so no fling).
+        val maxD = minOf(content - minOverlap, (expected * 1.3).toInt())
         if (maxD < 1) return -1
         // Blocks that look the same at the same spot in both frames didn't scroll:
         // background, overlays (the system screenshot thumbnail), a side pane on the
@@ -123,8 +138,9 @@ class Stitcher(
         for (i in still.indices) still[i] = abs(p.sig[i] - c.sig[i]) <= 1
 
         val cost = DoubleArray(maxD + 1) { Double.NaN }
+        val rowCosts = DoubleArray(content)
         for (d in 1..maxD) {
-            var n = 0; var sum = 0.0
+            var n = 0
             var y = top
             val end = bottom - d
             while (y < end) {
@@ -139,12 +155,19 @@ class Stitcher(
                 }
                 if (cnt >= 4) {
                     val diff = rs.toDouble() / cnt
-                    sum += if (diff > ROW_CAP) ROW_CAP else diff
-                    n++
+                    rowCosts[n++] = if (diff > ROW_CAP) ROW_CAP else diff
                 }
                 y++
             }
-            if (n >= 12) cost[d] = sum / n
+            if (n >= 12) {
+                // Score on the best-matching 65% of rows: overlays that scrolled in or out
+                // (a bottom bar hiding, a floating button) can't sink the right offset.
+                java.util.Arrays.sort(rowCosts, 0, n)
+                val keep = max(12, (n * 0.65).toInt())
+                var sum = 0.0
+                for (i in 0 until keep) sum += rowCosts[i]
+                cost[d] = sum / keep
+            }
         }
         val valid = cost.filter { !it.isNaN() }
         if (valid.isEmpty()) { lastScore = 0.0; return -1 }
@@ -232,8 +255,7 @@ class Stitcher(
 
     /** Builds the final image. Call once, at the end. */
     fun finish(): Bitmap {
-        val last = prev!!.px
-        if (!fixedKnown) writeRows(last, 0, height) else writeRows(last, height - footer, height)
+        writeRows(prev!!.px, prevTop, height)
         out.flush(); out.close()
         prev = null
 
