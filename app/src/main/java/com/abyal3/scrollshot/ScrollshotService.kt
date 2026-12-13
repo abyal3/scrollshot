@@ -238,9 +238,18 @@ class ScrollshotService : AccessibilityService() {
         vibrate(25)
         var stitcher: Stitcher? = null
         try {
-            val first = capture() ?: run { toast("Couldn't take a screenshot"); return }
+            // Wait until the screen is still (screenshot animation, thumbnail, page settling).
+            var first = capture() ?: run { toast("Couldn't take a screenshot"); return }
             val w = first.width; val h = first.height
             val st = Stitcher(w, h, cacheDir)
+            for (k in 0 until 8) {
+                delay(400)
+                val next = capture() ?: break
+                val same = withContext(Dispatchers.Default) { st.similar(first, next) }
+                first.recycle()
+                first = next
+                if (same) break
+            }
             stitcher = st
             val firstCopy = if (prefs.saveDebugFrames) first.copy(Bitmap.Config.ARGB_8888, false) else null
             withContext(Dispatchers.Default) { st.addFirst(first) }
@@ -268,14 +277,23 @@ class ScrollshotService : AccessibilityService() {
                     if (attempt == 1) delay(600)
                     val frame = capture() ?: break
                     if (debug) withContext(Dispatchers.IO) { saveDebug(frame, stamp, i * 10 + attempt) }
+                    val keep = if (!debug && attempt == 1) frame.copy(Bitmap.Config.ARGB_8888, false) else null
                     r = withContext(Dispatchers.Default) { st.add(frame, expected) }
+                    if (r == Stitcher.Result.FAILED && keep != null) {
+                        // Keep the frame that wouldn't line up, so it can be looked at.
+                        withContext(Dispatchers.IO) {
+                            st.previousFrame()?.let { saveDebug(it, stamp, 900); it.recycle() }
+                            saveDebug(keep, stamp, 901)
+                        }
+                    }
+                    keep?.recycle()
                     if (r == Stitcher.Result.ADDED || r == Stitcher.Result.FULL) break
                 }
                 var done = true
                 when (r) {
-                    Stitcher.Result.ADDED -> done = false
+                    Stitcher.Result.ADDED -> { done = false }
                     Stitcher.Result.END -> endReason = "end of page"
-                    Stitcher.Result.FAILED -> endReason = "frames didn't line up (confidence ${(st.lastScore * 100).toInt()}%)"
+                    Stitcher.Result.FAILED -> endReason = "frames didn't line up (confidence ${(st.lastScore * 100).toInt()}%) – the 2 frames are in Pictures/Scrollshots/debug"
                     Stitcher.Result.FULL -> endReason = "max image size"
                 }
                 if (done) break

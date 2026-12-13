@@ -116,7 +116,12 @@ class Stitcher(
         val minOverlap = max(60, content / 8)
         val maxD = content - minOverlap
         if (maxD < 1) return -1
-        // Average (capped) row difference for every possible offset.
+        // Blocks that look the same at the same spot in both frames didn't scroll:
+        // background, overlays (the system screenshot thumbnail), a side pane on the
+        // unfolded screen. Leave them out of the comparison.
+        val still = BooleanArray(height * BLOCKS)
+        for (i in still.indices) still[i] = abs(p.sig[i] - c.sig[i]) <= 1
+
         val cost = DoubleArray(maxD + 1) { Double.NaN }
         for (d in 1..maxD) {
             var n = 0; var sum = 0.0
@@ -124,8 +129,16 @@ class Stitcher(
             val end = bottom - d
             while (y < end) {
                 val a = y + d
-                if (c.info[y] || p.info[a]) {
-                    val diff = rowDiff(p.sig, a, c.sig, y)
+                var oc = y * BLOCKS; var op = a * BLOCKS
+                var cnt = 0; var rs = 0
+                for (k in 0 until BLOCKS) {
+                    if (!still[oc] && !still[op]) {
+                        rs += abs(p.sig[op] - c.sig[oc]); cnt++
+                    }
+                    oc++; op++
+                }
+                if (cnt >= 4) {
+                    val diff = rs.toDouble() / cnt
                     sum += if (diff > ROW_CAP) ROW_CAP else diff
                     n++
                 }
@@ -134,7 +147,7 @@ class Stitcher(
             if (n >= 12) cost[d] = sum / n
         }
         val valid = cost.filter { !it.isNaN() }
-        if (valid.isEmpty()) return -1
+        if (valid.isEmpty()) { lastScore = 0.0; return -1 }
         val best = valid.min()
         val median = valid.sorted()[valid.size / 2]
         lastScore = if (median > 0) 1.0 - best / median else 0.0
@@ -148,6 +161,24 @@ class Stitcher(
             if (bestD < 0 || abs(d - expected) < abs(bestD - expected)) bestD = d
         }
         return bestD
+    }
+
+    fun previousFrame(): Bitmap? = prev?.let { Bitmap.createBitmap(it.px, width, height, Bitmap.Config.ARGB_8888) }
+
+    /** True when two frames are (almost) the same – used to wait for the screen to settle. */
+    fun similar(a: Bitmap, b: Bitmap): Boolean {
+        val sa = Bitmap.createScaledBitmap(a, 64, 128, true)
+        val sb = Bitmap.createScaledBitmap(b, 64, 128, true)
+        val pa = IntArray(64 * 128); val pb = IntArray(64 * 128)
+        sa.getPixels(pa, 0, 64, 0, 0, 64, 128); sb.getPixels(pb, 0, 64, 0, 0, 64, 128)
+        sa.recycle(); sb.recycle()
+        var diff = 0L
+        for (i in pa.indices) {
+            val x = pa[i]; val y = pb[i]
+            diff += abs((x shr 16 and 0xFF) - (y shr 16 and 0xFF)) +
+                abs((x shr 8 and 0xFF) - (y shr 8 and 0xFF)) + abs((x and 0xFF) - (y and 0xFF))
+        }
+        return diff.toDouble() / (pa.size * 3) < 1.5
     }
 
     private fun rowDiff(s1: IntArray, y1: Int, s2: IntArray, y2: Int): Double {
