@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Scrollshot</string>
+    <string name="a11y_desc">Offers a scrolling screenshot right after you take a normal screenshot. It needs this permission to see the screen, take screenshots and scroll the app you are capturing. Nothing leaves your phone.</string>
+</resources>
