@@ -66,7 +66,7 @@ class MainActivity : Activity() {
             alpha = 0.6f
             setPadding(0, 0, 0, dp(12))
         })
-        root.addView(hint("Take a normal screenshot (power + volume down). A blue “Scrollshot” button appears at the top – tap it and the app scrolls down and stitches the page. Press any volume key to stop early. You can also add the Scrollshot tile to Quick Settings."))
+        root.addView(hint("Take a normal screenshot (power + volume down). A blue “Scrollshot” button appears at the top – tap it and the app scrolls down and stitches the page. Tap anywhere on the screen (or press a volume key) to stop early and keep what's captured so far. You can also add the Scrollshot tile to Quick Settings."))
 
         // --- Setup ---
         root.addView(header("Setup"))

@@ -62,6 +62,7 @@ class ScrollshotService : AccessibilityService() {
     @Volatile private var capturing = false
     @Volatile private var stopRequested = false
     private var job: Job? = null
+    private var stopView: View? = null
 
     override fun onServiceConnected() {
         instance = this
@@ -236,6 +237,7 @@ class ScrollshotService : AccessibilityService() {
         stopRequested = false
         setKeyFilter(true)
         vibrate(25)
+        showStopButton()
         var stitcher: Stitcher? = null
         try {
             // Wait until the screen is still (screenshot animation, thumbnail, page settling).
@@ -267,7 +269,11 @@ class ScrollshotService : AccessibilityService() {
 
             for (i in 1 until prefs.maxScreens) {
                 if (stopRequested) { endReason = "stopped"; break }
-                if (!swipe(x, fromY, toY)) { endReason = "scroll gesture was blocked"; break }
+                setStopLayerTouchable(false)
+                delay(40)
+                val swiped = swipe(x, fromY, toY)
+                setStopLayerTouchable(true)
+                if (!swiped) { endReason = "scroll gesture was blocked"; break }
                 delay(450)
                 if (stopRequested) { endReason = "stopped"; break }
 
@@ -326,13 +332,82 @@ class ScrollshotService : AccessibilityService() {
         } catch (e: Exception) {
             toast("Scrollshot failed: ${e.message}")
         } finally {
+            removeStopButton()
             stitcher?.abort()
             setKeyFilter(false)
             capturing = false
         }
     }
 
+    // ---- Tap-to-stop layer (its hint hides for a moment at every capture) ----
+
+    private var stopLp: WindowManager.LayoutParams? = null
+
+    /** Full-screen, invisible layer: a tap anywhere stops the capture. */
+    private fun showStopButton() {
+        removeStopButton()
+        val layer = android.widget.FrameLayout(this)
+        val hint = TextView(this).apply {
+            text = "Tap anywhere to stop"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setPadding(dp(16f), dp(8f), dp(16f), dp(8f))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(20f).toFloat()
+                setColor(Color.parseColor("#B0000000"))
+            }
+        }
+        layer.addView(hint, android.widget.FrameLayout.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        ).apply { bottomMargin = dp(140f) })
+        layer.setOnTouchListener { _, e ->
+            if (e.action == android.view.MotionEvent.ACTION_DOWN && !stopRequested) {
+                stopRequested = true
+                hint.text = "Stopping…"
+                vibrate(15)
+            }
+            true
+        }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        try {
+            wm.addView(layer, lp)
+            stopView = layer
+            stopLp = lp
+        } catch (_: Exception) {}
+    }
+
+    /** While our own swipe runs, let touches pass through to the app underneath. */
+    private fun setStopLayerTouchable(on: Boolean) {
+        val v = stopView ?: return
+        val lp = stopLp ?: return
+        lp.flags = if (on) lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        else lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        runCatching { wm.updateViewLayout(v, lp) }
+    }
+
+    private fun removeStopButton() {
+        stopView?.let { runCatching { wm.removeView(it) } }
+        stopView = null
+        stopLp = null
+    }
+
     private suspend fun capture(): Bitmap? {
+        val v = stopView ?: return captureRetrying()
+        v.alpha = 0f
+        delay(90) // let a couple of frames draw without the button
+        val shot = captureRetrying()
+        v.alpha = 1f
+        return shot
+    }
+
+    private suspend fun captureRetrying(): Bitmap? {
         repeat(4) {
             val r = captureOnce()
             if (r != null) return r
