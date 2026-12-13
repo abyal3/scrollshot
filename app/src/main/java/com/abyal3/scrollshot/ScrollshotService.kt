@@ -304,6 +304,12 @@ class ScrollshotService : AccessibilityService() {
             vibrate(40)
 
             val frames = st.frames
+            if (frames < 2) {
+                // Nothing was stitched: don't save a plain screenshot pretending to be a scrollshot.
+                st.abort(); stitcher = null
+                toast("No scrollshot made: $endReason")
+                return
+            }
             val uri = withContext(Dispatchers.IO) {
                 val bmp = st.finish()
                 stitcher = null

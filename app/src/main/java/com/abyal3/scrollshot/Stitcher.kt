@@ -157,7 +157,7 @@ class Stitcher(
         var bestD = -1
         for (d in 1..maxD) {
             val v = cost[d]
-            if (v.isNaN() || v > best * 1.15 + 0.5) continue
+            if (v.isNaN() || v > best * 1.03 + 0.15) continue
             if (bestD < 0 || abs(d - expected) < abs(bestD - expected)) bestD = d
         }
         return bestD
