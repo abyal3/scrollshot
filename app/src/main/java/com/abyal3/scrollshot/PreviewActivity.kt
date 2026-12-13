@@ -90,7 +90,8 @@ class PreviewActivity : Activity() {
                 while (w / sample > screenW * 1.2 || (w.toLong() / sample) * (h / sample) > 25_000_000L) sample *= 2
                 val tile = 3000 * sample
                 val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                runOnUiThread { info.text = "${w} × ${h} px · saved in Pictures/Scrollshots" }
+                val extra = intent.getStringExtra("info")?.let { "\n$it" } ?: ""
+                runOnUiThread { info.text = "${w} × ${h} px · saved in Pictures/Scrollshots$extra" }
                 var y = 0
                 while (y < h) {
                     val bottom = minOf(h, y + tile)

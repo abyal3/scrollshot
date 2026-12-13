@@ -89,6 +89,13 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, c -> prefs.offerAfterScreenshot = c }
         })
         root.addView(seekRow("Max screens", 3, 60, prefs.maxScreens) { prefs.maxScreens = it })
+        root.addView(Switch(this).apply {
+            text = "Save debug frames (Pictures/Scrollshots/debug)"
+            isChecked = prefs.saveDebugFrames
+            textSize = 16f
+            setPadding(0, dp(8), 0, dp(8))
+            setOnCheckedChangeListener { _, c -> prefs.saveDebugFrames = c }
+        })
         root.addView(seekRow("Button stays (seconds)", 2, 15, prefs.offerSeconds) { prefs.offerSeconds = it })
 
         // --- Updates ---

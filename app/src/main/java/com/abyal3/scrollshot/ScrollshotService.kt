@@ -242,6 +242,7 @@ class ScrollshotService : AccessibilityService() {
             val w = first.width; val h = first.height
             val st = Stitcher(w, h, cacheDir)
             stitcher = st
+            val firstCopy = if (prefs.saveDebugFrames) first.copy(Bitmap.Config.ARGB_8888, false) else null
             withContext(Dispatchers.Default) { st.addFirst(first) }
 
             val x = w / 2f
@@ -251,20 +252,34 @@ class ScrollshotService : AccessibilityService() {
             val expected = (fromY - toY).toInt() - slop
             var endReason = "end of page"
 
+            val debug = prefs.saveDebugFrames
+            val stamp = SimpleDateFormat("HHmmss", Locale.US).format(Date())
+            if (debug) withContext(Dispatchers.IO) { saveDebug(firstCopy!!, stamp, 0) }
+
             for (i in 1 until prefs.maxScreens) {
                 if (stopRequested) { endReason = "stopped"; break }
-                if (!swipe(x, fromY, toY)) { endReason = "scroll blocked"; break }
-                delay(380)
+                if (!swipe(x, fromY, toY)) { endReason = "scroll gesture was blocked"; break }
+                delay(450)
                 if (stopRequested) { endReason = "stopped"; break }
-                val frame = capture() ?: break
-                val r = withContext(Dispatchers.Default) { st.add(frame, expected) }
-                when (r) {
-                    Stitcher.Result.ADDED -> {}
-                    Stitcher.Result.END -> { endReason = "end of page"; break }
-                    Stitcher.Result.FAILED -> { endReason = "couldn't match frames"; break }
-                    Stitcher.Result.FULL -> { endReason = "max size"; break }
+
+                var r = Stitcher.Result.FAILED
+                // Try twice: the page may still be settling or loading images.
+                for (attempt in 0..1) {
+                    if (attempt == 1) delay(600)
+                    val frame = capture() ?: break
+                    if (debug) withContext(Dispatchers.IO) { saveDebug(frame, stamp, i * 10 + attempt) }
+                    r = withContext(Dispatchers.Default) { st.add(frame, expected) }
+                    if (r == Stitcher.Result.ADDED || r == Stitcher.Result.FULL) break
                 }
-                if (i == prefs.maxScreens - 1) endReason = "max screens"
+                var done = true
+                when (r) {
+                    Stitcher.Result.ADDED -> done = false
+                    Stitcher.Result.END -> endReason = "end of page"
+                    Stitcher.Result.FAILED -> endReason = "frames didn't line up (confidence ${(st.lastScore * 100).toInt()}%)"
+                    Stitcher.Result.FULL -> endReason = "max image size"
+                }
+                if (done) break
+                if (i == prefs.maxScreens - 1) endReason = "max screens reached"
             }
             setKeyFilter(false)
             capturing = false
@@ -277,9 +292,9 @@ class ScrollshotService : AccessibilityService() {
                 save(bmp).also { bmp.recycle() }
             }
             if (uri == null) { toast("Saving failed"); return }
-            toast("Scrollshot saved · $frames screens · $endReason")
             startActivity(Intent(this, PreviewActivity::class.java).apply {
                 data = uri
+                putExtra("info", "$frames screens · stopped because: $endReason")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
             })
         } catch (e: OutOfMemoryError) {
@@ -334,6 +349,17 @@ class ScrollshotService : AccessibilityService() {
             override fun onCancelled(g: GestureDescription?) { if (cont.isActive) cont.resume(false) }
         }, null)
         if (!ok1 && cont.isActive) cont.resume(false)
+    }
+
+    private fun saveDebug(bmp: Bitmap, stamp: String, n: Int) {
+        val copy = if (bmp.isRecycled) return else bmp
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "dbg_${stamp}_" + "%03d".format(n) + ".png")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Scrollshots/debug")
+        }
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
+        runCatching { contentResolver.openOutputStream(uri)!!.use { copy.compress(Bitmap.CompressFormat.PNG, 100, it) } }
     }
 
     private fun save(bmp: Bitmap): Uri? {

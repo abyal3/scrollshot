@@ -1,11 +1,11 @@
 package com.abyal3.scrollshot
 
 import android.graphics.Bitmap
+import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.io.BufferedInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
@@ -14,11 +14,12 @@ import kotlin.math.max
 /**
  * Stitches consecutive screen frames into one tall image.
  *
- * Every frame is reduced to one hash per pixel row. Between two frames we find
- * the fixed header/footer (rows that never change), then the vertical offset at
- * which the scrolling part of the new frame lines up with the previous one.
- * Only the new rows are kept, written to a raw cache file, so memory stays low
- * until the final image is put together.
+ * Each pixel row is reduced to a short "signature": the average brightness of
+ * [BLOCKS] horizontal blocks. Rows are compared with a tolerance, so text that
+ * renders a little differently after a fractional-pixel scroll still matches.
+ * We find the fixed header/footer, then the vertical offset that lines the new
+ * frame up with the previous one, and keep only the new rows (written to a raw
+ * cache file so memory stays low until the end).
  */
 class Stitcher(
     private val width: Int,
@@ -28,128 +29,163 @@ class Stitcher(
 ) {
     enum class Result { ADDED, END, FAILED, FULL }
 
+    companion object {
+        private const val BLOCKS = 48
+        private const val ROW_TOL = 5.0      // mean block difference (0–255) that still counts as "same row"
+        private const val INFO_MIN = 8       // min brightness spread for a row to be informative
+        private const val ROW_CAP = 30.0     // one very different row can't dominate the average
+        private const val MAX_COST = 25.0
+    }
+
     private val rawFile = File(cacheDir, "strips.raw").apply { delete() }
     private val out = FileOutputStream(rawFile).buffered(1 shl 20)
-    private val stripHeights = ArrayList<Int>()
     private val rowBytes = ByteBuffer.allocate(width * 4).order(ByteOrder.nativeOrder())
 
-    private var prevPx: IntArray? = null
-    private var prevHash: LongArray? = null
-    private var prevUni: BooleanArray? = null
+    private class Frame(val px: IntArray, val sig: IntArray, val info: BooleanArray)
 
+    private var prev: Frame? = null
     private var header = 0
     private var footer = 0
     private var fixedKnown = false
+
     var totalHeight = 0
         private set
     var frames = 0
+        private set
+    var lastScore = 0.0
         private set
 
     private val maxHeight: Int get() = (maxPixels / width).toInt()
 
     fun addFirst(bmp: Bitmap) {
-        val px = pixelsOf(bmp)
-        prevPx = px
-        val (h, u) = hashes(px)
-        prevHash = h; prevUni = u
+        prev = analyse(bmp)
         frames = 1
     }
 
-    /** [expected] is how far (px) we tried to scroll. */
+    /** [expected] is roughly how far (px) we tried to scroll. */
     fun add(bmp: Bitmap, expected: Int): Result {
-        val px = pixelsOf(bmp)
-        val (ch, cu) = hashes(px)
-        val ph = prevHash!!; val pu = prevUni!!
+        val cur = analyse(bmp)
+        val p = prev!!
 
-        if (ch.contentEquals(ph)) return Result.END
+        // Nothing moved → end of the page.
+        var moved = 0
+        for (y in 0 until height) if (rowDiff(p.sig, y, cur.sig, y) > ROW_TOL) moved++
+        if (moved < height / 100 + 3) return Result.END
 
         if (!fixedKnown) {
-            var top = 0
-            while (top < height && ph[top] == ch[top]) top++
-            var bottom = 0
-            while (bottom < height - top && ph[height - 1 - bottom] == ch[height - 1 - bottom]) bottom++
-            if (top + bottom > height * 0.7) { top = 0; bottom = 0 }
-            header = top; footer = bottom
+            header = fixedRun(p, cur, fromTop = true)
+            footer = fixedRun(p, cur, fromTop = false)
+            if (header + footer > height * 0.6) { header = 0; footer = 0 }
             fixedKnown = true
-            // First frame: everything above the footer.
-            writeRows(prevPx!!, 0, height - footer)
+            writeRows(p.px, 0, height - footer)
         }
 
         val b = height - footer
-        val c = b - header
-        val d = findOffset(ph, pu, ch, cu, header, c, expected)
+        val d = findOffset(p, cur, header, b, expected)
         if (d <= 0) return Result.FAILED
-
         if (totalHeight + d + footer > maxHeight) return Result.FULL
 
-        writeRows(px, b - d, b)
-        prevPx = px; prevHash = ch; prevUni = cu
+        writeRows(cur.px, b - d, b)
+        prev = cur
         frames++
         return Result.ADDED
     }
 
-    private fun findOffset(
-        ph: LongArray, pu: BooleanArray, ch: LongArray, cu: BooleanArray,
-        top: Int, c: Int, expected: Int,
-    ): Int {
-        val minOverlap = max(40, c / 10)
-        var bestD = -1
-        var bestScore = 0.0
-        for (d in 1..(c - minOverlap)) {
-            val overlap = c - d
-            val allowed = overlap / 25 + 1
-            var match = 0; var considered = 0; var miss = 0
-            var i = 0
-            while (i < overlap) {
-                val a = top + d + i
-                val bRow = top + i
-                if (ph[a] != ch[bRow]) {
-                    miss++; considered++
-                    if (miss > allowed) break
-                } else if (!pu[a]) {
-                    match++; considered++
+    /** Rows at the top (or bottom) that stay the same between frames: toolbars, nav bars. */
+    private fun fixedRun(p: Frame, c: Frame, fromTop: Boolean): Int {
+        var run = 0
+        var badStreak = 0
+        var lastGood = 0
+        val limit = (height * 0.35).toInt()
+        while (run < limit) {
+            val y = if (fromTop) run else height - 1 - run
+            if (rowDiff(p.sig, y, c.sig, y) <= ROW_TOL / 2) {
+                badStreak = 0; lastGood = run + 1
+            } else {
+                badStreak++
+                // A few odd rows (e.g. the clock ticking) don't end the bar.
+                if (badStreak > 6) break
+            }
+            run++
+        }
+        return lastGood
+    }
+
+    private fun findOffset(p: Frame, c: Frame, top: Int, bottom: Int, expected: Int): Int {
+        val content = bottom - top
+        val minOverlap = max(60, content / 8)
+        val maxD = content - minOverlap
+        if (maxD < 1) return -1
+        // Average (capped) row difference for every possible offset.
+        val cost = DoubleArray(maxD + 1) { Double.NaN }
+        for (d in 1..maxD) {
+            var n = 0; var sum = 0.0
+            var y = top
+            val end = bottom - d
+            while (y < end) {
+                val a = y + d
+                if (c.info[y] || p.info[a]) {
+                    val diff = rowDiff(p.sig, a, c.sig, y)
+                    sum += if (diff > ROW_CAP) ROW_CAP else diff
+                    n++
                 }
-                i++
+                y++
             }
-            if (miss > allowed || considered < 8) continue
-            val score = match.toDouble() / considered
-            val better = when {
-                score > bestScore + 0.002 -> true
-                abs(score - bestScore) <= 0.002 && abs(d - expected) < abs(bestD - expected) -> true
-                else -> false
-            }
-            if (better) { bestScore = score; bestD = d }
+            if (n >= 12) cost[d] = sum / n
         }
-        return if (bestScore >= 0.95) bestD else -1
+        val valid = cost.filter { !it.isNaN() }
+        if (valid.isEmpty()) return -1
+        val best = valid.min()
+        val median = valid.sorted()[valid.size / 2]
+        lastScore = if (median > 0) 1.0 - best / median else 0.0
+        // The right offset must stand out clearly from all the wrong ones.
+        if (best > 0.5 * median || best > MAX_COST) return -1
+        // Repeating content (lists) can give several near-equal minima: take the one closest to the swipe.
+        var bestD = -1
+        for (d in 1..maxD) {
+            val v = cost[d]
+            if (v.isNaN() || v > best * 1.15 + 0.5) continue
+            if (bestD < 0 || abs(d - expected) < abs(bestD - expected)) bestD = d
+        }
+        return bestD
     }
 
-    private fun hashes(px: IntArray): Pair<LongArray, BooleanArray> {
-        val h = LongArray(height)
-        val u = BooleanArray(height)
-        // Skip the right edge, where scrollbars fade in and out.
-        val xEnd = (width * 0.95).toInt()
-        for (y in 0 until height) {
-            val base = y * width
-            val first = px[base] and 0xF8F8F8
-            var hash = -3750763034362895579L
-            var uni = true
-            var x = 0
-            while (x < xEnd) {
-                val p = px[base + x] and 0xF8F8F8
-                if (p != first) uni = false
-                hash = (hash xor p.toLong()) * 1099511628211L
-                x += 2
-            }
-            h[y] = hash; u[y] = uni
-        }
-        return h to u
+    private fun rowDiff(s1: IntArray, y1: Int, s2: IntArray, y2: Int): Double {
+        var o1 = y1 * BLOCKS; var o2 = y2 * BLOCKS
+        var sum = 0
+        repeat(BLOCKS) { sum += abs(s1[o1++] - s2[o2++]) }
+        return sum.toDouble() / BLOCKS
     }
 
-    private fun pixelsOf(bmp: Bitmap): IntArray {
+    private fun analyse(bmp: Bitmap): Frame {
         val px = IntArray(width * height)
         bmp.getPixels(px, 0, width, 0, 0, width, height)
         bmp.recycle()
-        return px
+        val sig = IntArray(height * BLOCKS)
+        val info = BooleanArray(height)
+        // Skip the right edge, where scrollbars fade in and out.
+        val usable = (width * 0.95).toInt()
+        val bw = max(1, usable / BLOCKS)
+        for (y in 0 until height) {
+            val base = y * width
+            var mn = 255; var mx = 0
+            for (k in 0 until BLOCKS) {
+                var s = 0; var cnt = 0
+                var x = k * bw
+                val xe = minOf(usable, x + bw)
+                while (x < xe) {
+                    val v = px[base + x]
+                    s += ((v shr 16 and 0xFF) * 3 + (v shr 8 and 0xFF) * 6 + (v and 0xFF)) / 10
+                    cnt++; x += 2
+                }
+                val avg = if (cnt > 0) s / cnt else 0
+                sig[y * BLOCKS + k] = avg
+                if (avg < mn) mn = avg
+                if (avg > mx) mx = avg
+            }
+            info[y] = mx - mn >= INFO_MIN
+        }
+        return Frame(px, sig, info)
     }
 
     private fun writeRows(px: IntArray, from: Int, to: Int) {
@@ -160,20 +196,15 @@ class Stitcher(
             ib.put(px, y * width, width)
             out.write(rowBytes.array(), 0, width * 4)
         }
-        stripHeights.add(to - from)
         totalHeight += to - from
     }
 
     /** Builds the final image. Call once, at the end. */
     fun finish(): Bitmap {
-        val last = prevPx!!
-        if (!fixedKnown) {
-            writeRows(last, 0, height)
-        } else {
-            writeRows(last, height - footer, height)
-        }
+        val last = prev!!.px
+        if (!fixedKnown) writeRows(last, 0, height) else writeRows(last, height - footer, height)
         out.flush(); out.close()
-        prevPx = null
+        prev = null
 
         val result = Bitmap.createBitmap(width, totalHeight, Bitmap.Config.ARGB_8888)
         val row = IntArray(width)
